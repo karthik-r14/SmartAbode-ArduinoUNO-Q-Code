@@ -1,0 +1,343 @@
+import sys
+import os
+import socket
+import time
+import threading
+import builtins
+import asyncio
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from smart_abode_agent.agent import root_agent
+from google.genai import types
+from datetime import datetime
+from pathlib import Path
+from dotenv import load_dotenv
+
+session_service = InMemorySessionService()
+APP_NAME = "smart_abode_agent"
+USER_ID = "service_user"
+SESSION_ID = "session_abc"
+
+# Create ADK runner once and reuse it
+adk_runner = Runner(
+    agent=root_agent,
+    app_name=APP_NAME,
+    session_service=session_service
+)
+
+adk_runner_lock = threading.Lock()
+
+sys.stdout.reconfigure(line_buffering=True)
+print("======== Bootstrapping Smart Abode Environment ========")
+
+# 1. Path Discovery
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+VENV_SITE_PACKAGES = os.path.join(CURRENT_DIR, ".venv", "lib", "python3.13", "site-packages")
+
+if os.path.exists(VENV_SITE_PACKAGES):
+    sys.path.insert(0, VENV_SITE_PACKAGES)
+    print(f"Successfully injected VENV path: {VENV_SITE_PACKAGES}")
+else:
+    print(f"WARNING: Could not find .venv at {VENV_SITE_PACKAGES}.")
+
+# 2. Load .env
+ENV_PATH = os.path.join(CURRENT_DIR, ".env")
+load_dotenv(dotenv_path=ENV_PATH, override=True)
+os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "FALSE"
+if "GOOGLE_API_KEY" not in os.environ:
+    os.environ["GOOGLE_API_KEY"] = os.getenv("GOOGLE_API_KEY")
+
+# 3. Firebase Initialization
+import firebase_admin
+from firebase_admin import credentials, firestore
+
+try:
+    cred_path = os.path.join(CURRENT_DIR, "firebase_service_account.json")
+    cred = credentials.Certificate(cred_path)
+    firebase_admin.initialize_app(cred)
+    db = firestore.client()
+    builtins.firestore_db = db
+    print("Firebase initialized successfully.")
+except Exception as e:
+    print(f"CRITICAL: Firebase init failed: {e}")
+    db = None
+    builtins.firestore_db = None
+
+# 4. State & Bridge Setup
+from arduino.app_utils import Bridge
+
+builtins.local_led_state = {
+    "bedroom_led": {"led_state": False, "brightness": 0, "needs_hardware_sync": False},
+    "hall_led": {"led_state": False, "brightness": 0, "needs_hardware_sync": False}
+}
+
+builtins.lighting_config = {
+    "adaptive_enabled": False
+}
+
+# Presence tracking defaults
+builtins.last_motion_time = 0
+builtins.OCCUPANCY_TIMEOUT = 1  # minutes 
+
+def ensure_session(session_service):
+    """
+    An internal async block wrapped inside asyncio.run so it can be 
+    safely executed inside standard synchronous background threads.
+    """
+    async def _async_ensure():
+        session = await session_service.get_session(
+            app_name=APP_NAME, user_id=USER_ID, session_id=SESSION_ID
+        )
+        if session is None:
+            session = await session_service.create_session(
+                app_name=APP_NAME, user_id=USER_ID, session_id=SESSION_ID
+            )
+        return session
+
+    return asyncio.run(_async_ensure())
+
+
+def run_adk_agent_runner(room_id, analog_pct):
+    agent_prompt = (
+        f"System Alert: Motion detected in the {room_id}. "
+        f"The current ambient light is {analog_pct}%. Please evaluate "
+        f"this light intensity autonomously to determine the optimal comfort level. "
+        f"Activate the {room_id} and set its brightness tool command based on your cognitive logic."
+    )
+    
+    print(f"Senses triggered. Prompting ADK Agent: '{agent_prompt}'")
+    
+    try:
+        ensure_session(session_service)
+
+        content = types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=agent_prompt)]
+        )
+
+        with adk_runner_lock:
+            events = adk_runner.run(
+                user_id=USER_ID,
+                session_id=SESSION_ID,
+                new_message=content
+            )
+        
+        print("Agent Response: ", end="")
+        for event in events:
+            if event.content and event.content.parts:
+                print(event.content.parts[0].text, end="")
+        print() 
+
+    except Exception as e:
+        print(f"Error invoking ADK agent: {e}")                    
+
+# 5. HARDWARE SYNC WORKER THREAD
+def hardware_sync_worker():
+    while True:
+        for room_id in ["bedroom_led", "hall_led"]:
+            state = builtins.local_led_state.get(room_id)
+            if state and state.get("needs_hardware_sync"):
+                state["needs_hardware_sync"] = False 
+                
+                state_int = 1 if state["led_state"] else 0
+                payload = f"{room_id},{state_int},{state['brightness']}"
+                try:
+                    Bridge.call("set_room_led", payload)
+                except Exception as e:
+                    print(f"Bridge dropped frame for {room_id}: {e}")
+        time.sleep(0.1) 
+
+threading.Thread(target=hardware_sync_worker, daemon=True).start()
+
+# 6. Firestore Listener for Device Control & Settings
+def on_device_update(col_snapshot, changes, read_time):
+    for change in changes:
+        if change.type.name in ['ADDED', 'MODIFIED']:
+            doc = change.document
+            room_id = doc.id 
+            data = doc.to_dict()
+            
+            if data.get("source") == "adk_agent":
+                continue
+                
+            current_cache = builtins.local_led_state.get(room_id, {})
+            new_state = data.get("led_state", False)
+            new_brightness = data.get("brightness", 0)
+
+            if current_cache.get("led_state") != new_state or current_cache.get("brightness") != new_brightness:
+                print(f"App sync: {room_id} -> State: {new_state}, Bright: {new_brightness}")
+                builtins.local_led_state[room_id] = {
+                    "led_state": new_state, 
+                    "brightness": new_brightness,
+                    "needs_hardware_sync": True
+                }
+
+def on_config_update(col_snapshot, changes, read_time):
+    for change in changes:
+        doc_id = change.document.id
+        data = change.document.to_dict()
+
+        if doc_id == "lighting_config":
+            builtins.lighting_config["adaptive_enabled"] = data.get(
+                "adaptive_enabled",
+                False
+            )
+            print(
+                f"Config sync: Adaptive="
+                f"{builtins.lighting_config['adaptive_enabled']}"
+            )
+
+        elif doc_id == "pir_motion_sensor_config":
+            timeout = data.get("occupancy_timeout")
+
+            if timeout is not None:
+                try:
+                    builtins.OCCUPANCY_TIMEOUT = int(timeout)
+                    print(
+                        f"Config sync: OCCUPANCY_TIMEOUT="
+                        f"{builtins.OCCUPANCY_TIMEOUT}minute(s)"
+                    )
+                except (TypeError, ValueError):
+                    print(
+                        f"Invalid occupancy_timeout value received: {timeout}"
+                    )               
+            
+
+if db:
+    device_ref = db.collection("device_control")
+    device_watch = device_ref.on_snapshot(on_device_update)
+    
+    config_ref = db.collection("system_settings")
+    config_watch = config_ref.on_snapshot(on_config_update)
+
+# 7. Hardware Sensor Monitor (Event-Driven / State Change Detection)
+builtins.last_sensor_state = {"temperature": None, "humidity": None, "ldr_digital": None, "ldr_analog_pct": None}
+
+def monitor_hardware_sensors():
+    while True:
+        # Check DHT11 Sensor
+        try:
+            dht_data = Bridge.call("get_dht")
+            if dht_data and dht_data != "error":
+                t_str, h_str = dht_data.split(",")
+                t_val, h_val = float(t_str.strip()), float(h_str.strip())
+                
+                # Software Interrupt: Only push to Firestore if the values have changed
+                if (t_val != builtins.last_sensor_state["temperature"] or 
+                    h_val != builtins.last_sensor_state["humidity"]):
+                    
+                    # Cache the new values
+                    builtins.last_sensor_state["temperature"] = t_val
+                    builtins.last_sensor_state["humidity"] = h_val
+                    
+                    if db:
+                        current_time = datetime.now().strftime("%B %d, %Y at %I:%M:%S %p")
+                        db.collection("sensor_data").document("hall_sensor").set({
+                            "temperature": t_val,
+                            "humidity": h_val,
+                            "timestamp": current_time
+                        })
+                        print(f"Sensor Interrupt: Change detected. Cloud updated to Temp: {t_val}°C, Hum: {h_val}%")
+        except Exception as e:
+            pass 
+            
+        # Check LDR Sensor (Both Digital and Analog telemetry)
+        try:
+            ldr_digital_data = Bridge.call("get_ldr_digital")
+            ldr_analog_data = Bridge.call("get_ldr_analog")
+            
+            analog_pct = 0 # Default scope
+            
+            if ldr_digital_data and ldr_digital_data != "error" and ldr_analog_data and ldr_analog_data != "error":
+                ldr_digital_val = int(ldr_digital_data.strip())   # Returns 1 for Dark, 0 for Bright
+                analog_val = int(ldr_analog_data.strip())         # Returns 0 to 1023
+                
+                # Convert raw 10-bit ADC (0-1023) to a flat percentage
+                analog_pct = 100 - int(round((analog_val / 1023.0) * 100))
+                
+                # Check for digital state alterations
+                digital_changed = (ldr_digital_val != builtins.last_sensor_state["ldr_digital"])
+                
+                # Check for analog variance using a 5% software threshold filter
+                if builtins.last_sensor_state.get("ldr_analog_pct") is None:
+                    analog_changed = True
+                else:
+                    analog_changed = (abs(analog_pct - builtins.last_sensor_state["ldr_analog_pct"]) >= 5)
+                
+                if digital_changed or analog_changed:
+                    builtins.last_sensor_state["ldr_digital"] = ldr_digital_val
+                    builtins.last_sensor_state["ldr_analog_pct"] = analog_pct
+                    
+                    if db:
+                        current_time = datetime.now().strftime("%B %d, %Y at %I:%M:%S %p")
+                        status_str = "Dark" if ldr_digital_val == 1 else "Bright"
+                        db.collection("sensor_data").document("detect_light_sensor").set({
+                            "is_dark": bool(ldr_digital_val == 1),
+                            "status": status_str,
+                            "analog_percentage": analog_pct,
+                            "timestamp": current_time
+                        })
+                        print(f"Sensor Interrupt: Light level changed. Cloud updated -> Status: {status_str}, Intensity: {analog_pct}%")
+            
+            # --- PIR Sensor Check & Agentic Lighting Logic ---
+            pir_data = Bridge.call("get_pir")
+            pir_val = int(pir_data.strip()) if (pir_data and pir_data != "error") else 0
+
+            # If movement is captured, update the master timestamp of presence
+            if pir_val == 1:
+                builtins.last_motion_time = time.time()
+                print("Hardware Interrupt: Motion detected! Resetting presence timer.")
+            
+            # Determine if room is virtually occupied (PIR is high OR we are inside the grace period)
+            time_since_motion = time.time() - builtins.last_motion_time
+            OCCUPANCY_TIMEOUT_IN_SECONDS = builtins.OCCUPANCY_TIMEOUT * 60 
+            is_occupied = (pir_val == 1) or (time_since_motion < OCCUPANCY_TIMEOUT_IN_SECONDS)
+
+            
+            # Evaluate Adaptive Lighting only if enabled by user
+            if builtins.lighting_config["adaptive_enabled"]:
+                room_id = "bedroom_led" # The room the sensors apply to
+                current_state = builtins.local_led_state[room_id]
+                
+                if is_occupied:
+                    # Room is occupied/active -> Trigger Agent directly if the light is currently OFF
+                    if not current_state["led_state"]:
+                           run_adk_agent_runner(room_id, analog_pct)
+                         
+                else:
+                     # Grace period expired with no motion detected -> Turn OFF
+                     if current_state["led_state"]:
+                        builtins.local_led_state[room_id]["led_state"] = False
+                        builtins.local_led_state[room_id]["brightness"] = 0
+                        builtins.local_led_state[room_id]["needs_hardware_sync"] = True
+                        print(f"Agentic Action: Grace period of {builtins.OCCUPANCY_TIMEOUT}minute(s) expired. Conserving energy.")
+
+                        # 2. Update Firestore using the synchronous builtins.db client
+                        try:
+                            current_time = datetime.now().strftime("%B %d, %Y at %I:%M:%S %p")
+                            # Reference your target document path
+                            doc_ref = builtins.firestore_db.collection("device_control").document(room_id)
+                            doc_ref.update({
+                                "led_state": False,
+                                "brightness": 0,
+                                "source": "agent_override",
+                                "timestamp": current_time
+                            })
+                            print(f"Cloud Sync: Updated {room_id} to OFF state in Firestore.")
+                        except Exception as fs_error:
+                            print(f"Cloud Sync Warning: Failed to write to Firestore via builtins.db: {fs_error}")    
+        except Exception as e:
+            pass 
+        
+        # High frequency check context window (100ms) to ensure instant edge capturing
+        time.sleep(0.1)
+
+threading.Thread(target=monitor_hardware_sensors, daemon=True).start()
+
+# 8. App Lifecycle
+from google.adk.cli.fast_api import get_fast_api_app
+import uvicorn
+app = get_fast_api_app(agents_dir=CURRENT_DIR, web=True, allow_origins=["*"])
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8080)

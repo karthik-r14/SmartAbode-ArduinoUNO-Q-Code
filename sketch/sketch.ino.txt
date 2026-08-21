@@ -1,0 +1,111 @@
+#include <Arduino_RouterBridge.h>
+#include <DHT.h>
+
+// Pin Definitions
+#define HALL_LED_PIN 9      // Must be PWM capable
+#define BEDROOM_LED_PIN 10  // Must be PWM capable
+#define DHT_PIN 2
+#define DHT_TYPE DHT11
+#define LDR_DIGITAL_PIN 3           // D0 pin of LM393 LDR module connected to Digital Pin 3
+#define LDR_ANALOG_PIN A0
+#define PIR_PIN 4
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// Forward Declarations
+bool set_room_led(String payload);
+String get_dht_readings();
+String get_ldr_digital_reading();
+String get_ldr_analog_reading();
+String get_pir_status();
+
+void setup() {
+  pinMode(HALL_LED_PIN, OUTPUT);
+  pinMode(BEDROOM_LED_PIN, OUTPUT);
+  
+  // Ensure LEDs start OFF
+  analogWrite(HALL_LED_PIN, 0);
+  analogWrite(BEDROOM_LED_PIN, 0);
+  
+  // Configure LM393 D0 pin as input
+  pinMode(LDR_DIGITAL_PIN, INPUT);
+  pinMode(LDR_ANALOG_PIN, INPUT);
+  pinMode(PIR_PIN, INPUT);
+  
+  dht.begin();
+  
+  Bridge.begin();
+  Monitor.begin();
+
+  // Register the unified RPC endpoints expected by Python
+  Bridge.provide("set_room_led", set_room_led);
+  Bridge.provide("get_dht", get_dht_readings);
+  Bridge.provide("get_ldr_digital", get_ldr_digital_reading);
+  Bridge.provide("get_ldr_analog", get_ldr_analog_reading);
+  Bridge.provide("get_pir", get_pir_status);
+}
+
+void loop() {
+  delay(10); // Prevent thread starvation
+}
+
+// Unified parser function for the payload: "room_name,state,brightness"
+// Example payload: "bedroom_led,1,100"
+bool set_room_led(String payload) {
+  // 1. Find the commas to split the string
+  int firstComma = payload.indexOf(',');
+  int secondComma = payload.indexOf(',', firstComma + 1);
+
+  if (firstComma == -1 || secondComma == -1) {
+    return false; // Malformed payload
+  }
+
+  // 2. Extract the data parts
+  String room = payload.substring(0, firstComma);
+  int state = payload.substring(firstComma + 1, secondComma).toInt();
+  int brightness = payload.substring(secondComma + 1).toInt();
+
+  // 3. Calculate final PWM value (0-255)
+  int pwm_value = 0;
+  if (state == 1) {
+    pwm_value = map(constrain(brightness, 0, 100), 0, 100, 0, 255);
+  }
+
+  // 4. Apply to the correct hardware pin
+  if (room == "hall_led") {
+    analogWrite(HALL_LED_PIN, pwm_value);
+    return true;
+  } 
+  else if (room == "bedroom_led") {
+    analogWrite(BEDROOM_LED_PIN, pwm_value);
+    return true;
+  }
+
+  return false; // Room not recognized
+}
+
+// Returns a comma-separated string to avoid complex JSON parsing in C++
+String get_dht_readings() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  
+  if (isnan(h) || isnan(t)) {
+    return "error";
+  }
+  return String(t) + "," + String(h);
+}
+
+String get_ldr_digital_reading() {
+  // Reads digital threshold from LM393 hardware comparator
+  // Typically: Returns "1" when ambient light drops below the threshold (Dark)
+  //            Returns "0" when ambient light is above the threshold (Bright)
+  return String(digitalRead(LDR_DIGITAL_PIN));
+}
+
+
+String get_ldr_analog_reading() { return String(analogRead(LDR_ANALOG_PIN)); }
+
+String get_pir_status() {
+  // Returns "1" if motion detected, "0" otherwise
+  return String(digitalRead(PIR_PIN));
+}

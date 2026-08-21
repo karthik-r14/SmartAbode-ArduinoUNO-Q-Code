@@ -1,0 +1,365 @@
+import os
+import sys
+import builtins
+import logging
+from pathlib import Path
+from datetime import datetime
+
+# Configure logging at the absolute top
+logging.basicConfig(level=logging.INFO)
+
+def initialize_virtual_env():
+    # 1. Dynamic Path Discovery (Avoids hardcoding Python 3.13)
+    CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+    lib_dir = os.path.join(CURRENT_DIR, ".venv", "lib")
+    VENV_SITE_PACKAGES = None
+
+    if os.path.exists(lib_dir):
+        for item in os.listdir(lib_dir):
+            if item.startswith("python"):
+                candidate = os.path.join(lib_dir, item, "site-packages")
+                if os.path.exists(candidate):
+                    VENV_SITE_PACKAGES = candidate
+                    break
+
+    # Fallback to hardcoded default if dynamic discovery can't find it
+    if not VENV_SITE_PACKAGES:
+        VENV_SITE_PACKAGES = os.path.join(CURRENT_DIR, ".venv", "lib", "python3.13", "site-packages")
+
+    if os.path.exists(VENV_SITE_PACKAGES):
+        if VENV_SITE_PACKAGES not in sys.path:
+            sys.path.insert(0, VENV_SITE_PACKAGES)
+        print(f"Successfully injected VENV path: {VENV_SITE_PACKAGES}")
+    else:
+        print(f"WARNING: Could not find .venv at {VENV_SITE_PACKAGES}.")
+
+    # 2. Load .env safely after path injection
+    try:
+        from dotenv import load_dotenv
+        ENV_PATH = os.path.join(CURRENT_DIR, ".env")
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
+    except ImportError:
+        print("WARNING: 'python-dotenv' module not found in environment.")
+
+    os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "FALSE"
+    
+    # Check if API Key exists safely
+    if not os.environ.get("GOOGLE_API_KEY"):
+        print("WARNING: GOOGLE_API_KEY is not set in environment or .env file.")
+
+    # 3. Firebase Initialization
+    try:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
+        
+        cred_path = os.path.join(CURRENT_DIR, "firebase_service_account.json")
+        if os.path.exists(cred_path):
+            cred = credentials.Certificate(cred_path)
+            firebase_admin.initialize_app(cred)
+            db = firestore.client()
+            
+            # Unified database binding names to prevent NoneType exceptions
+            builtins.firestore_db = db
+            builtins.db = db 
+            print("Firebase initialized successfully.")
+        else:
+            print(f"CRITICAL: 'firebase_service_account.json' missing at {cred_path}")
+            builtins.firestore_db = None
+            builtins.db = None
+    except Exception as e:
+        print(f"CRITICAL: Firebase init failed: {e}")
+        builtins.firestore_db = None
+        builtins.db = None
+
+# Execute environment setup before loading hardware boundaries
+initialize_virtual_env()
+
+try:
+    from arduino.app_utils import Bridge
+    ARDUINO_ENV = True
+except Exception as e:
+    logging.warning(f"Could not bind to Arduino Bridge: {e}")
+    ARDUINO_ENV = False
+
+
+def get_system_status() -> dict:
+    """Returns the current state of the home."""
+    if hasattr(builtins, 'local_led_state'):
+        return builtins.local_led_state
+    return {}
+
+
+def control_room_led(room: str, state: str, brightness: int) -> dict:
+    """Controls the lighting for a specific room in the house.
+    Args:
+        room: Must be either 'hall' or 'bedroom'.
+        state: The operation mode, either 'ON' or 'OFF'.
+        brightness: Integer from 0 to 100 representing light intensity.
+    """
+    clean_room = str(room).strip().lower()
+    clean_state = str(state).strip().upper()
+    
+    if clean_room not in ["hall", "bedroom"]:
+        return {"error": "Invalid room. Use 'hall' or 'bedroom'."}
+
+    # Map string intent to boolean
+    is_on = True if clean_state in ["ON", "TRUE", "1"] else False
+    
+    # Ensure brightness is within bounds
+    brightness = max(0, min(100, int(brightness)))
+    if not is_on:
+        brightness = 0
+
+    room_doc = f"{clean_room}_led"
+    
+    logging.info(f"Agent modifying {room_doc} -> State: {is_on}, Brightness: {brightness}")
+
+    # 1. Update Hardware via Bridge
+    if ARDUINO_ENV:
+        try:
+            state_int = 1 if is_on else 0
+            # Sends a payload like "bedroom_led,1,100" to the C++ sketch
+            Bridge.call("set_room_led", f"{room_doc},{state_int},{brightness}")
+        except Exception as err:
+            logging.error(f"Hardware RPC failed: {err}")
+
+    # 2. Update Local Cache
+    if hasattr(builtins, 'local_led_state'):
+        if not isinstance(builtins.local_led_state, dict):
+            builtins.local_led_state = {}
+        builtins.local_led_state[room_doc] = {"led_state": is_on, "brightness": brightness}
+
+    # 3. Update Firestore (so the Android App UI updates)
+    if hasattr(builtins, 'firestore_db') and builtins.firestore_db:
+        try:
+            current_time = datetime.now().strftime("%B %d, %Y at %I:%M:%S %p")
+            builtins.firestore_db.collection("device_control").document(room_doc).set({
+                "led_state": is_on,
+                "brightness": brightness,
+                "source": "adk_agent",  # Critical: Tells main.py to ignore this update!
+                "timestamp": current_time
+            })
+            logging.info("Successfully synced agent changes to Firestore.")
+        except Exception as e:
+            logging.error(f"Failed to sync to Firestore: {e}")
+
+    return {
+        "status": "success", 
+        "room": clean_room, 
+        "led_state": is_on, 
+        "brightness": brightness
+    }
+
+
+import logging
+import pytz
+from datetime import datetime
+
+def set_contextual_lighting(room_id: str, ambient_light_pct: int) -> dict:
+    """
+    Sets LED brightness based on room context, ambient light, and current IST.
+    
+    Args:
+        room_id (str): 'hall' or 'bedroom'.
+        ambient_light_pct (int): Current LDR analog reading in percent (0-100).
+    """
+    # 1. Determine Time of Day in IST
+    ist = pytz.timezone('Asia/Kolkata')
+    current_hour = datetime.now(ist).hour
+    
+    if 6 <= current_hour < 18:
+        time_of_day = 'day'
+    elif 18 <= current_hour < 22:
+        time_of_day = 'evening'
+    else:
+        time_of_day = 'night'
+
+    clean_room = str(room_id).strip().lower()
+    
+    # 2. Define comfort logic
+    # Night: max 40%, Day/Evening: max 100%
+    base_brightness = 100 if time_of_day != 'night' else 40
+    
+    # Hall vs Bedroom preference
+    if clean_room == 'bedroom':
+        # Bedroom cap is always lower for comfort
+        base_brightness = min(base_brightness, 60)
+        
+    # Adaptive Calculation: Daylight harvesting
+    target_brightness = max(0, min(base_brightness, (100 - int(ambient_light_pct))))
+    
+    target_state = "ON" if target_brightness > 0 else "OFF"
+    
+    reasoning = (f"Set {clean_room} to {target_brightness}% for {time_of_day} "
+                 f"({current_hour}:00 IST) with {ambient_light_pct}% ambient light.")
+    
+    logging.info(f"Contextual Logic Executed: {reasoning}")
+    
+    # 3. Execute change
+    result = control_room_led(clean_room, target_state, target_brightness)
+    
+    if result.get("status") == "success":
+        return {"status": "success", "brightness": target_brightness, "reason": reasoning}
+    else:
+        return {"status": "error", "message": result.get("error", "Hardware mapping failed")}
+
+
+def get_dht11_data() -> dict:
+    """Reads the current temperature and humidity from the home sensors."""
+    
+    # 1. Try to get live, real-time data from the Hardware Bridge
+    if ARDUINO_ENV:
+        try:
+            dht_data = Bridge.call("get_dht")
+            if dht_data and dht_data != "error":
+                t, h = dht_data.split(",")
+                return {
+                    "source": "live_hardware",
+                    "temperature": float(t),
+                    "humidity": float(h),
+                    "location": "hall"
+                }
+        except Exception as e:
+            logging.warning(f"Hardware bridge busy or failed for DHT: {e}. Falling back to Firestore.")
+
+    # 2. Fallback: Get the latest known data from Firestore DB
+    if hasattr(builtins, 'firestore_db') and builtins.firestore_db:
+        try:
+            doc = builtins.firestore_db.collection("sensor_data").document("hall_sensor").get()
+            if doc.exists:
+                data = doc.to_dict()
+                return {
+                    "source": "firestore_cache",
+                    "temperature": data.get("temperature"),
+                    "humidity": data.get("humidity"),
+                    "timestamp": data.get("timestamp"),
+                    "location": "hall"
+                }
+        except Exception as e:
+            logging.error(f"Failed to fetch sensor data from Firestore: {e}")
+
+    return {"error": "Failed to retrieve sensor data from both hardware and database."}
+
+
+def get_ldr_data() -> dict:
+    """Reads the current ambient light level from the bedroom LDR sensor."""
+    
+    # 1. Try to get live, real-time data from the Hardware Bridge
+    if ARDUINO_ENV:
+        try:
+            ldr_digital = Bridge.call("get_ldr_digital")
+            ldr_analog = Bridge.call("get_ldr_analog")
+            
+            if ldr_digital and ldr_digital != "error" and ldr_analog and ldr_analog != "error":
+                ldr_val = int(ldr_digital.strip())
+                raw_analog = int(ldr_analog.strip())
+                
+                # INVERTED SCALE: Converts raw ADC so 0% = Covered (Dark) and 100% = Exposed (Bright)
+                analog_pct = 100 - int(round((raw_analog / 1023.0) * 100))
+                
+                return {
+                    "source": "live_hardware",
+                    "is_dark": bool(ldr_val == 1),
+                    "status": "Dark" if ldr_val == 1 else "Bright",
+                    "analog_percentage": analog_pct,
+                    "location": "bedroom"
+                }
+        except Exception as e:
+            logging.warning(f"Hardware bridge busy or failed for LDR: {e}. Falling back to Firestore.")
+
+    # 2. Fallback: Get the latest known data from Firestore DB
+    if hasattr(builtins, 'firestore_db') and builtins.firestore_db:
+        try:
+            doc = builtins.firestore_db.collection("sensor_data").document("detect_light_sensor").get()
+            if doc.exists:
+                data = doc.to_dict()
+                return {
+                    "source": "firestore_cache",
+                    "is_dark": data.get("is_dark"),
+                    "status": data.get("status"),
+                    "analog_percentage": data.get("analog_percentage"),
+                    "timestamp": data.get("timestamp"),
+                    "location": "bedroom"
+                }
+        except Exception as e:
+            logging.error(f"Failed to fetch LDR data from Firestore: {e}")
+
+    return {"error": "Failed to retrieve LDR data from both hardware and database."}
+
+
+def send_push_notification(title: str, body: str) -> dict:
+    """Sends a push notification to the SmartAbode Android app to alert the user about system actions.
+
+    This tool should be invoked by the agent whenever an automated action is performed, 
+    such as adjusting light brightness for adaptive lighting, changing system mode, 
+    or responding to sensor thresholds.
+    
+    Args:
+        title (str): The title of the notification (e.g., "SmartAbode Alert").
+        body (str): The specific message content (e.g., "Hall LED adjusted to 80% due to low ambient light").
+    """
+    try:
+        from firebase_admin import messaging
+        
+        logging.info(f"Attempting to send push notification. Title: {title}, Body: {body}")
+        
+        # This message is sent to all devices subscribed to the 'smartabode_alerts' topic
+        message = messaging.Message(
+            notification=messaging.Notification(
+                title=title,
+                body=body,
+            ),
+            topic='smartabode_alerts',
+        )
+        
+        # Send the message
+        response = messaging.send(message)
+        logging.info(f"Successfully sent push notification. Response: {response}")
+        return {"status": "success", "message_id": response}
+        
+    except Exception as e:
+        logging.error(f"Failed to send push notification: {e}")
+        return {"status": "error", "error": str(e)}
+
+def set_adaptive_lighting(state: str) -> dict:
+    """
+    Enables or disables the autonomous Adaptive Lighting feature.
+    
+    This tool acts as the master control flag. When enabled, the edge hardware (Arduino/MPU)
+    will autonomously adjust LED brightness based on LDR (light) and PIR (occupancy) sensors.
+    When disabled, lighting reverts to manual control.
+
+    Args:
+        state: The desired operational state, either 'ON' (to enable) or 'OFF' (to disable).
+    """
+    clean_state = str(state).strip().upper()
+    is_enabled = True if clean_state in ["ON", "TRUE", "1", "ENABLE"] else False
+    
+    logging.info(f"Agent modifying Adaptive Lighting -> State: {is_enabled}")
+
+    # 1. Update Firestore Database (The Single Source of Truth)
+    if hasattr(builtins, 'firestore_db') and builtins.firestore_db:
+        try:
+            # Updating the specific config document identified in the SmartAbode architecture
+            config_ref = builtins.firestore_db.collection("system_settings").document("lighting_config")
+            
+            # Using merge=True ensures we don't overwrite other user preferences (like light_threshold_percent)
+            config_ref.set({
+                "adaptive_enabled": is_enabled
+            }, merge=True)
+            
+            logging.info(f"Successfully synced adaptive_enabled flag ({is_enabled}) to Firestore.")
+            
+            return {
+                "status": "success",
+                "feature": "adaptive_lighting",
+                "adaptive_enabled": is_enabled,
+                "message": f"Adaptive lighting has been successfully turned {'ON. Manual brightness adjustments are now locked.' if is_enabled else 'OFF. Manual brightness controls are now restored.'}"
+            }
+            
+        except Exception as e:
+            logging.error(f"Failed to update adaptive lighting in Firestore: {e}")
+            return {"error": f"Failed to sync to database: {str(e)}"}
+    else:
+        logging.warning("Firestore DB not initialized. Cannot set adaptive lighting.")
+        return {"error": "Firestore database is not connected."}
